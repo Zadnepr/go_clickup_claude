@@ -79,9 +79,36 @@ type RunnerControl interface {
 	ModelEffort() (model, effort string)
 }
 
+// GenerationStatus — состояние очереди генерации для GET /api/generate.
+type GenerationStatus struct {
+	InWindow bool     `json:"in_window"`
+	Active   string   `json:"active"`
+	Pending  []string `json:"pending"`
+}
+
+// GenerationControl — ручное управление генерацией платёжных методов:
+// запуск конкретной задачи (без окна и тега, только список GEN_LIST_ID) или
+// пересканирование списка, отмена идущей генерации, состояние очереди.
+type GenerationControl interface {
+	RunNow(ctx context.Context, taskID string) (submitted []string, err error)
+	RequestCancel(taskID string) bool
+	Status() GenerationStatus
+}
+
 // Deps — зависимости HTTP-слоя.
 type Deps struct {
-	Queue         QueueControl
+	Queue QueueControl
+	// GenQueue — очередь генерации: вебхук ставит в неё каждое событие,
+	// условие (список, тег, статус, окно) она проверяет сама. nil —
+	// генерация выключена.
+	GenQueue Submitter
+	// Generation — ручное управление генерацией (POST /api/generate...).
+	// nil — эндпоинты не регистрируются.
+	Generation GenerationControl
+	// GenWorkdir/GenPHPBinary — если GenWorkdir задан, /readyz проверяет
+	// ещё и приложение panels и php (генерация включена).
+	GenWorkdir    string
+	GenPHPBinary  string
 	Trigger       ManualRunner // ручной запуск через POST /api/run
 	WebhookSecret string       // пусто -> эндпоинт вебхука не регистрируется
 	Store         DataStore
@@ -125,6 +152,12 @@ func NewMux(deps Deps) *http.ServeMux {
 	mux.HandleFunc("POST /api/tasks/{task_id}/cancel", newTaskControlHandler(deps, taskActionCancel))
 	mux.HandleFunc("POST /api/tasks/{task_id}/pause", newTaskControlHandler(deps, taskActionPause))
 	mux.HandleFunc("POST /api/tasks/{task_id}/resume", newTaskControlHandler(deps, taskActionResume))
+
+	if deps.Generation != nil {
+		mux.HandleFunc("GET /api/generate", newGenerationStatusHandler(deps))
+		mux.HandleFunc("POST /api/generate", newGenerationRunHandler(deps))
+		mux.HandleFunc("POST /api/generate/{task_id}/cancel", newGenerationCancelHandler(deps))
+	}
 
 	// "/{$}", а не просто "/": голый "/" в net/http регистрируется как
 	// подкаталог и матчит ЛЮБОЙ путь без более специфичного обработчика —

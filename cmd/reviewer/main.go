@@ -15,9 +15,11 @@ import (
 
 	"github.com/Zadnepr/go_clickup_claude/internal/clickup"
 	"github.com/Zadnepr/go_clickup_claude/internal/config"
+	"github.com/Zadnepr/go_clickup_claude/internal/generate"
 	"github.com/Zadnepr/go_clickup_claude/internal/httpapi"
 	"github.com/Zadnepr/go_clickup_claude/internal/queue"
 	"github.com/Zadnepr/go_clickup_claude/internal/review"
+	"github.com/Zadnepr/go_clickup_claude/internal/schedule"
 	"github.com/Zadnepr/go_clickup_claude/internal/slack"
 	"github.com/Zadnepr/go_clickup_claude/internal/store"
 )
@@ -91,13 +93,19 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 	defer st.Close()
 
 	var recoveredTaskIDs []string
+	var interruptedGen []store.RecoveredRun
 	if runs, err := st.RecoverFromRestart(context.Background()); err != nil {
 		logger.Error("failed to recover runs after restart", "error", err.Error())
 	} else if len(runs) > 0 {
 		for _, r := range runs {
+			if r.Kind == store.KindGenerate {
+				interruptedGen = append(interruptedGen, r)
+				continue
+			}
 			recoveredTaskIDs = append(recoveredTaskIDs, r.TaskID)
 		}
-		logger.Warn("recovered runs left running by a previous instance, resuming them", "count", len(runs), "task_ids", recoveredTaskIDs)
+		logger.Warn("recovered runs left running by a previous instance", "count", len(runs),
+			"review_task_ids", recoveredTaskIDs, "interrupted_generations", len(interruptedGen))
 	}
 
 	cuClient := clickup.NewClient(cfg.CUAPIToken, cfg.CUTeamID, clickup.WithLogger(logger))
@@ -127,8 +135,31 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		q.SubmitResume(taskID)
 	}
 
+	genQueue, err := startGeneration(cfg, cuClient, st, notifier, logger)
+	if err != nil {
+		return err
+	}
+	if genQueue != nil {
+		for _, r := range interruptedGen {
+			genQueue.HandleInterrupted(context.Background(), r.RunID, r.TaskID)
+		}
+	} else if len(interruptedGen) > 0 {
+		logger.Warn("generation is disabled (GEN_LIST_ID is empty) but interrupted generation runs were found", "count", len(interruptedGen))
+	}
+
+	var genSubmitter httpapi.Submitter
+	var genControl httpapi.GenerationControl
+	if genQueue != nil {
+		genSubmitter = genQueue
+		genControl = &generationTrigger{cfg: cfg, cuClient: cuClient, queue: genQueue}
+	}
+
 	mux := httpapi.NewMux(httpapi.Deps{
 		Queue:         q,
+		GenQueue:      genSubmitter,
+		Generation:    genControl,
+		GenWorkdir:    genWorkdir(cfg),
+		GenPHPBinary:  cfg.Gen.PHPBinary,
 		Trigger:       &manualRunner{cfg: cfg, cuClient: cuClient, queue: q, logger: logger},
 		WebhookSecret: cfg.CUWebhookSecret,
 		Store:         st,
@@ -156,7 +187,7 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 	stopReconcile := make(chan struct{})
 	if cfg.ReconcileInterval > 0 {
 		logger.Info("reconcile loop starting", "interval", cfg.ReconcileInterval.String())
-		go runReconcileLoop(cfg, cuClient, q, logger, stopReconcile)
+		go runReconcileLoop(cfg, cuClient, q, genQueue, logger, stopReconcile)
 	} else {
 		logger.Warn("reconcile loop disabled (RECONCILE_INTERVAL <= 0)")
 	}
@@ -187,26 +218,135 @@ func run(cfg *config.Config, logger *slog.Logger) error {
 		logger.Error("http server shutdown error", "error", err.Error())
 	}
 
-	q.Shutdown(cfg.ReviewTimeout)
+	if genQueue != nil {
+		// Параллельно с очередью ревью: обе ждут свои прогоны.
+		done := make(chan struct{})
+		go func() {
+			genQueue.Shutdown(cfg.Gen.Timeout)
+			close(done)
+		}()
+		q.Shutdown(cfg.ReviewTimeout)
+		<-done
+	} else {
+		q.Shutdown(cfg.ReviewTimeout)
+	}
 
 	return nil
+}
+
+func genWorkdir(cfg *config.Config) string {
+	if !cfg.Gen.Enabled {
+		return ""
+	}
+	return cfg.Gen.Workdir
+}
+
+// startGeneration поднимает очередь генерации платёжных методов, если задан
+// GEN_LIST_ID; иначе возвращает nil.
+func startGeneration(cfg *config.Config, cuClient *clickup.Client, st *store.Store, notifier *slack.Notifier, logger *slog.Logger) (*generate.Queue, error) {
+	if !cfg.Gen.Enabled {
+		logger.Info("generation pipeline disabled (GEN_LIST_ID is empty)")
+		return nil, nil
+	}
+	loc, err := time.LoadLocation(cfg.Gen.Timezone)
+	if err != nil {
+		return nil, fmt.Errorf("GEN_TZ: %w", err)
+	}
+	window, err := schedule.Parse(cfg.Gen.Window, loc)
+	if err != nil {
+		return nil, fmt.Errorf("GEN_WINDOW: %w", err)
+	}
+	gq := generate.New(generate.Deps{
+		ClickUp: cuClient,
+		Store:   st,
+		Slack:   notifier,
+		Generator: &generate.PHPRunner{
+			PHPBinary: cfg.Gen.PHPBinary,
+			Workdir:   cfg.Gen.Workdir,
+			ResultDir: cfg.Gen.ResultDir,
+			ExtraArgs: cfg.Gen.ExtraArgs,
+		},
+		Cfg:    cfg,
+		Window: window,
+		Logger: logger,
+	})
+	gq.Start()
+	logger.Info("generation pipeline enabled", "list_id", cfg.Gen.ListID, "tag", cfg.Gen.TriggerTag,
+		"status", cfg.Gen.StatusTrigger, "window", window.String(), "timeout", cfg.Gen.Timeout.String(), "workdir", cfg.Gen.Workdir)
+	return gq, nil
+}
+
+// scanAndSubmitGeneration — сверка списка генерации: задачи с тегом
+// GEN_TRIGGER_TAG в колонке GEN_STATUS_TRIGGER. Вне окна не сканирует —
+// задачи всё равно не стартуют, а лишние запросы к ClickUp не нужны.
+func scanAndSubmitGeneration(ctx context.Context, cfg *config.Config, cuClient *clickup.Client, gq *generate.Queue) ([]string, error) {
+	if !gq.InWindow() {
+		return nil, nil
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	tasks, err := cuClient.ListTasksByTagAndStatus(scanCtx, cfg.Gen.ListID, cfg.Gen.TriggerTag, cfg.Gen.StatusTrigger)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(tasks))
+	for _, t := range tasks {
+		gq.Submit(t.ID)
+		ids = append(ids, t.ID)
+	}
+	return ids, nil
+}
+
+// generationTrigger реализует httpapi.GenerationControl.
+type generationTrigger struct {
+	cfg      *config.Config
+	cuClient *clickup.Client
+	queue    *generate.Queue
+}
+
+func (g *generationTrigger) RunNow(ctx context.Context, taskID string) ([]string, error) {
+	if taskID != "" {
+		g.queue.SubmitManual(taskID)
+		return []string{taskID}, nil
+	}
+	return scanAndSubmitGeneration(ctx, g.cfg, g.cuClient, g.queue)
+}
+
+func (g *generationTrigger) RequestCancel(taskID string) bool {
+	return g.queue.RequestCancel(taskID)
+}
+
+func (g *generationTrigger) Status() httpapi.GenerationStatus {
+	return httpapi.GenerationStatus{
+		InWindow: g.queue.InWindow(),
+		Active:   g.queue.Active(),
+		Pending:  g.queue.Pending(),
+	}
 }
 
 // runReconcileLoop — сверка (Требование 1.2): раз в ReconcileInterval
 // запрашивает задачи списка с нужным тегом и статусом и ставит в очередь
 // всё, что ещё не обрабатывалось. Закрывает класс проблем с потерянными
 // вебхуками.
-func runReconcileLoop(cfg *config.Config, cuClient *clickup.Client, q *queue.Queue, logger *slog.Logger, stop <-chan struct{}) {
+func runReconcileLoop(cfg *config.Config, cuClient *clickup.Client, q *queue.Queue, gq *generate.Queue, logger *slog.Logger, stop <-chan struct{}) {
 	logger.Info("reconcile loop entered")
 	ticker := time.NewTicker(cfg.ReconcileInterval)
 	defer ticker.Stop()
 
-	reconcileOnce(cfg, cuClient, q, logger)
+	reconcileAll := func() {
+		reconcileOnce(cfg, cuClient, q, logger)
+		if gq != nil {
+			if _, err := scanAndSubmitGeneration(context.Background(), cfg, cuClient, gq); err != nil {
+				logger.Error("reconcile: failed to list generation tasks", "error", err.Error())
+			}
+		}
+	}
+	reconcileAll()
 
 	for {
 		select {
 		case <-ticker.C:
-			reconcileOnce(cfg, cuClient, q, logger)
+			reconcileAll()
 		case <-stop:
 			return
 		}

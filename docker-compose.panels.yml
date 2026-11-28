@@ -1,0 +1,31 @@
+# Единый контейнер: ревью + ночная генерация платёжных методов.
+#   docker compose -f docker-compose.panels.yml up -d --build
+# Пути томов — пример, поправьте под сервер. Рабочие копии PaymentsMethods и
+# Migrations должны быть ОТДЕЛЬНЫМИ клонами: генератор переключает их на
+# master и пушит ветки.
+services:
+  reviewer:
+    build:
+      context: .
+      dockerfile: Dockerfile.panels
+      args:
+        BASE_IMAGE: ${PANELS_BASE_IMAGE:?укажите образ panels_php84 в PANELS_BASE_IMAGE}
+        RUN_USER: ${PANELS_RUN_USER:-www-data}
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    # Должен быть больше GEN_TIMEOUT (по умолчанию 90m): иначе передеплой
+    # убьёт генерацию посреди работы.
+    stop_grace_period: 95m
+    env_file:
+      - .env
+    volumes:
+      - ./data:/data
+      # Код panels и рабочие копии для генерации (пример раскладки).
+      - /srv/autogen/panel:/var/www/panel
+      - /srv/autogen/PaymentsMethods:/var/www/PaymentsMethods
+      - /srv/autogen/Migrations:/var/www/Migrations
+      # Репозитории для ревью (REPO_PATH).
+      - /srv/autogen/review:/repo
+      # Deploy key с правом push только в PaymentsMethods и Migrations.
+      # - ./deploy_key:/home/www-data/.ssh/id_ed25519:ro

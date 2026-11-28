@@ -98,6 +98,44 @@ func TestGetTask_ExtractsDeveloperCustomField(t *testing.T) {
 	}
 }
 
+func TestGetTask_ExtractsTextCustomFields(t *testing.T) {
+	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/task/123":
+			json.NewEncoder(w).Encode(map[string]any{
+				"id":     "123",
+				"status": map[string]string{"status": "to do"},
+				"list":   map[string]string{"id": "list1"},
+				"custom_fields": []map[string]any{
+					{"name": "Date developing", "type": "date", "value": "1788224400000"},
+					{"name": " Payment Method ", "type": "short_text", "value": "CrystalPay"},
+					{"name": "Documentation URL", "type": "url", "value": "https://docs.crystalpay.io/"},
+					{"name": "Currencies", "type": "text", "value": "  "},
+					{"name": "Empty", "type": "text"},
+				},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/list/list1":
+			json.NewEncoder(w).Encode(map[string]any{"statuses": []map[string]string{}})
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	})
+
+	task, err := c.GetTask(context.Background(), "123")
+	if err != nil {
+		t.Fatalf("GetTask error: %v", err)
+	}
+	if got := task.TextField("payment method"); got != "CrystalPay" {
+		t.Errorf("payment method = %q", got)
+	}
+	if got := task.TextField("Documentation URL"); got != "https://docs.crystalpay.io/" {
+		t.Errorf("documentation url = %q", got)
+	}
+	if len(task.TextFields) != 2 {
+		t.Errorf("TextFields = %+v, want only 2 non-empty text fields", task.TextFields)
+	}
+}
+
 func TestGetTask_NoDeveloperCustomField(t *testing.T) {
 	c, _ := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		switch {

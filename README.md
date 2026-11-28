@@ -523,6 +523,90 @@ watch -n2 'sqlite3 -header -column ./data/state.db \
 можно переопределить только на этот прогон через `POST /api/run` или кнопку
 запуска в дашборде — общий дефолт при этом не меняется.
 
+## Генерация платёжных методов (ночной пайплайн)
+
+Второй пайплайн сервиса, независимый от ревью: в нерабочее время берёт задачи
+из отдельного списка ClickUp и запускает генератор платёжных методов из
+PaymentsMethods (`php yii payment-generator/generate`) **в том же контейнере**
+(см. `Dockerfile.panels`, `docker-compose.panels.yml`). Включается, когда задан
+`GEN_LIST_ID`; все настройки — `GEN_*` в [.env.example](.env.example).
+
+Содержательную работу делает PHP: researcher → coder/reviewer → миграции →
+публикация веток → логи и комментарий со списком веток в задаче. Go отвечает
+за очередь, окно времени, статусы карточки, Slack и учёт прогонов.
+
+**Как это работает**
+
+1. Вебхук или сверка (`RECONCILE_INTERVAL`) находит задачу в списке
+   `GEN_LIST_ID` с тегом `GEN_TRIGGER_TAG` в колонке `GEN_STATUS_TRIGGER`.
+2. Если окно `GEN_WINDOW` закрыто, задача ждёт: сверка внутри окна подберёт
+   её сама. Вне окна сверка списка генерации не выполняется.
+3. Задача переводится в `GEN_STATUS_RUNNING`, в Slack уходит «генерация
+   начата». Входные данные берутся из custom fields задачи:
+   `GEN_FIELD_METHOD`, по умолчанию «Payment Name» (имя класса, например `CrystalPay`),
+   `GEN_FIELD_DOCS_URL`, по умолчанию «Documentation» (ссылка на документацию API),
+   `GEN_FIELD_CURRENCIES`, по умолчанию «Currency» (JSON валют, например `{"USD":["EUR"]}`), номер —
+   custom id задачи (`PNL-1234`). Если что-то не заполнено или невалидно,
+   генератор не запускается: задача уходит в `GEN_STATUS_FAIL` с
+   комментарием, что исправить.
+4. Запуск (рабочая директория `GEN_WORKDIR`, таймаут `GEN_TIMEOUT`):
+
+   ```
+   php yii payment-generator/generate <Method> <docsUrl> <currenciesJson> \
+       --task=PNL-1234 --unattended --result-file=<GEN_RESULT_DIR>/PNL-1234-run<id>.json \
+       --interactive=0 $GEN_EXTRA_ARGS
+   ```
+
+   Генератор запускается в своей группе процессов: при таймауте или отмене
+   SIGTERM получает и php, и запущенные им `claude`, через 30 с — SIGKILL.
+   Полный вывод — в `<GEN_RESULT_DIR>/PNL-1234-run<id>.log`. Процесс не
+   наследует `SLACK_WEBHOOK_URL` и `CU_WEBHOOK_SECRET`.
+5. Итог берётся из JSON `--result-file`, а если его нет — из кода выхода:
+
+   | status | Что делает сервис |
+   |---|---|
+   | `ok` | `GEN_STATUS_DONE`, исполнитель `GEN_ASSIGNEE_ON_DONE` → Developer → автор, тег снят. Ветки в задаче комментирует сам генератор |
+   | `rejected`, `blocked`, `invalid_input` | `GEN_STATUS_FAIL`, исполнитель `GEN_ASSIGNEE_ON_FAIL` → Developer → автор, тег снят, комментарий с причиной и концом вывода |
+   | `usage_limit` | задача возвращается в `GEN_STATUS_TRIGGER`, тег остаётся, очередь генерации на паузе `USAGE_LIMIT_PAUSE`, прогон `paused` |
+   | `error`, таймаут, отмена, сбой запуска | карточка остаётся в `GEN_STATUS_RUNNING` с тегом (сверка её не подберёт), комментарий с путём к логу, прогон `failed`. Повтор — вернуть задачу в `GEN_STATUS_TRIGGER` |
+
+6. Генерации идут строго по одной: генератор переключает ветки общей рабочей
+   копии и занимает следующий номер константы в `PaymentConstants.php`.
+
+**Рестарт посреди генерации.** В отличие от ревью, генерация автоматически
+не возобновляется: она не идемпотентна (файлы метода, миграции, ветки).
+Прерванный прогон помечается `failed`, в задачу и Slack уходит сообщение —
+человек проверяет рабочую копию и возвращает задачу в очередь.
+
+**Учёт.** Прогоны генерации лежат в той же таблице `runs` с `kind = 'generate'`
+(вердикт — статус генератора, стоимость — `metrics.total_cost_usd`), этапы —
+в `run_stages` (`setup` → `input` → `generate` → `decide`).
+
+**API**
+
+```bash
+curl localhost:8080/api/generate                                  # окно открыто?, текущая задача, ожидающие
+curl -X POST localhost:8080/api/generate -d '{"task_id":"abc123"}' # сразу, без окна и тега (только список GEN_LIST_ID)
+curl -X POST localhost:8080/api/generate                          # пересканировать список (стартует только в окне)
+curl -X POST localhost:8080/api/generate/abc123/cancel            # прервать идущую генерацию
+```
+
+`/readyz` при включённой генерации дополнительно проверяет `GEN_WORKDIR` и
+`php --version`.
+
+**Единый контейнер.** `Dockerfile.panels` собирает Go-бинарник и кладёт его в
+PHP 8.4-образ panels (`--build-arg BASE_IMAGE=...`). Перед первым запуском
+проверьте в этом образе:
+
+- `php yii payment-generator/generate ... --dry-run` работает без БД/Redis
+  (иначе контейнеру нужен доступ к ним);
+- `claude` в PATH и авторизован (`CLAUDE_CODE_OAUTH_TOKEN`), `clickup_token`
+  и `clickup_team_id` прописаны в `params-local.php`;
+- у `RUN_USER` есть запись в `/data`, рабочие копии PaymentsMethods и
+  Migrations, `runtime/` и `var/`, а git может пушить (deploy key);
+- PaymentsMethods и Migrations для генерации — отдельные клоны, не те, что
+  смонтированы для ревью в `REPO_PATH` и не рабочие копии разработчиков.
+
 ## Переменные окружения
 
 Полный список — в [.env.example](.env.example) и в исходном ТЗ
@@ -539,7 +623,9 @@ internal/slack          отправка уведомлений (Block Kit)
 internal/store          SQLite, таблица runs (дедупликация, восстановление)
 internal/review         запуск claude, разбор вывода, контракт вердикта
 internal/queue          очередь и воркеры, оркестрация полного цикла задачи
-internal/httpapi        вебхук, healthz, readyz
+internal/httpapi        вебхук, healthz, readyz, JSON API, дашборд
+internal/generate       ночная генерация платёжных методов (очередь, запуск php, итог)
+internal/schedule       окно времени генерации (GEN_WINDOW)
 review-patch.md         патч контракта вердикта для команды /review-go
 ```
 

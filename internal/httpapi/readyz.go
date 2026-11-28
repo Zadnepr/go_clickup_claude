@@ -37,6 +37,24 @@ func newReadyzHandler(deps Deps) http.HandlerFunc {
 			return
 		}
 
+		if deps.GenWorkdir != "" {
+			if info, err := os.Stat(deps.GenWorkdir); err != nil || !info.IsDir() {
+				if err == nil {
+					err = fmt.Errorf("%s is not a directory", deps.GenWorkdir)
+				}
+				writeNotReady(w, deps, "generation workdir not available", err)
+				return
+			}
+			php := deps.GenPHPBinary
+			if php == "" {
+				php = "php"
+			}
+			if err := exec.CommandContext(ctx, php, "--version").Run(); err != nil {
+				writeNotReady(w, deps, "php binary not responding", err)
+				return
+			}
+		}
+
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("ok"))
 	}
