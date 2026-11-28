@@ -33,10 +33,19 @@ const (
 	StatusInterrupted = "interrupted"
 )
 
+// Виды прогонов (колонка runs.kind).
+const (
+	KindReview   = "review"
+	KindGenerate = "generate"
+)
+
 // Run — одна запись таблицы runs.
 type Run struct {
 	ID     int64
 	TaskID string
+	// Kind — вид прогона: KindReview (ревью задачи) или KindGenerate
+	// (генерация платёжного метода, см. internal/generate).
+	Kind string
 	// CustomID — человекочитаемый ID задачи в ClickUp (например, "PNL-4528"),
 	// если он был на ней задан (см. SetRunTaskInfo) — отдельно от TaskID
 	// (нативный ID ClickUp), чтобы дашборд показывал знакомое имя задачи, а
@@ -260,6 +269,7 @@ func migrateRunColumns(db *sql.DB) error {
 		{"custom_id", "TEXT NOT NULL DEFAULT ''"},
 		{"task_name", "TEXT NOT NULL DEFAULT ''"},
 		{"slack_message", "TEXT NOT NULL DEFAULT ''"},
+		{"kind", "TEXT NOT NULL DEFAULT 'review'"},
 	}
 	for _, c := range columns {
 		if existing[c.name] {
@@ -294,13 +304,19 @@ func (s *Store) Close() error {
 // результат ревью, а инфраструктурный сбой, тег в этом случае не снимается,
 // и повторную попытку должна суметь запустить сама сверка.
 func (s *Store) TryEnqueue(ctx context.Context, taskID string) (runID int64, enqueued bool, err error) {
+	return s.TryEnqueueKind(ctx, taskID, KindReview)
+}
+
+// TryEnqueueKind — TryEnqueue для прогона заданного вида (см. KindReview,
+// KindGenerate). Дедупликация по task_id общая для всех видов.
+func (s *Store) TryEnqueueKind(ctx context.Context, taskID, kind string) (runID int64, enqueued bool, err error) {
 	res, err := s.db.ExecContext(ctx, `
-		INSERT INTO runs (task_id, status, started_at)
-		SELECT ?, ?, ?
+		INSERT INTO runs (task_id, kind, status, started_at)
+		SELECT ?, ?, ?, ?
 		WHERE NOT EXISTS (
 			SELECT 1 FROM runs WHERE task_id = ? AND status IN (?, ?)
 		)
-	`, taskID, StatusQueued, time.Now().UTC(), taskID, StatusQueued, StatusRunning)
+	`, taskID, kind, StatusQueued, time.Now().UTC(), taskID, StatusQueued, StatusRunning)
 	if err != nil {
 		return 0, false, fmt.Errorf("enqueue task %s: %w", taskID, err)
 	}
@@ -338,9 +354,9 @@ func (s *Store) TryEnqueue(ctx context.Context, taskID string) (runID int64, enq
 func (s *Store) ReopenOrEnqueue(ctx context.Context, taskID string) (runID int64, enqueued bool, err error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id FROM runs
-		WHERE task_id = ? AND status IN (?, ?)
+		WHERE task_id = ? AND kind = ? AND status IN (?, ?)
 		ORDER BY id DESC LIMIT 1
-	`, taskID, StatusPaused, StatusInterrupted)
+	`, taskID, KindReview, StatusPaused, StatusInterrupted)
 
 	var existingID int64
 	switch scanErr := row.Scan(&existingID); {
@@ -445,6 +461,7 @@ func (s *Store) MarkPaused(ctx context.Context, runID int64, sessionID, errMsg s
 type RecoveredRun struct {
 	RunID  int64
 	TaskID string
+	Kind   string
 }
 
 // RecoverFromRestart переводит все прогоны в состоянии running в interrupted
@@ -454,14 +471,14 @@ type RecoveredRun struct {
 // сторона доводит прогон до конца тем же run_id (см. Queue.SubmitResume),
 // переиспользуя уже пройденные этапы из run_stages, а не начиная с нуля.
 func (s *Store) RecoverFromRestart(ctx context.Context) ([]RecoveredRun, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, task_id FROM runs WHERE status = ?`, StatusRunning)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, task_id, kind FROM runs WHERE status = ?`, StatusRunning)
 	if err != nil {
 		return nil, fmt.Errorf("recover from restart: list running: %w", err)
 	}
 	var recovered []RecoveredRun
 	for rows.Next() {
 		var r RecoveredRun
-		if err := rows.Scan(&r.RunID, &r.TaskID); err != nil {
+		if err := rows.Scan(&r.RunID, &r.TaskID, &r.Kind); err != nil {
 			rows.Close()
 			return nil, fmt.Errorf("recover from restart: scan run: %w", err)
 		}
@@ -709,10 +726,10 @@ func (s *Store) Ping(ctx context.Context) error {
 func (s *Store) GetRun(ctx context.Context, runID int64) (*Run, error) {
 	var r Run
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, task_id, custom_id, task_name, status, verdict, session_id, started_at, finished_at, error,
+		SELECT id, task_id, kind, custom_id, task_name, status, verdict, session_id, started_at, finished_at, error,
 		       input_tokens, output_tokens, cost_usd, slack_message
 		FROM runs WHERE id = ?
-	`, runID).Scan(&r.ID, &r.TaskID, &r.CustomID, &r.TaskName, &r.Status, &r.Verdict, &r.SessionID, &r.StartedAt, &r.FinishedAt, &r.Error,
+	`, runID).Scan(&r.ID, &r.TaskID, &r.Kind, &r.CustomID, &r.TaskName, &r.Status, &r.Verdict, &r.SessionID, &r.StartedAt, &r.FinishedAt, &r.Error,
 		&r.InputTokens, &r.OutputTokens, &r.CostUSD, &r.SlackMessage)
 	if err != nil {
 		return nil, fmt.Errorf("get run %d: %w", runID, err)
@@ -724,7 +741,7 @@ func (s *Store) GetRun(ctx context.Context, runID int64) (*Run, error) {
 // эндпоинта GET /api/status.
 func (s *Store) ListActive(ctx context.Context) ([]Run, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, task_id, custom_id, task_name, status, verdict, session_id, started_at, finished_at, error,
+		SELECT id, task_id, kind, custom_id, task_name, status, verdict, session_id, started_at, finished_at, error,
 		       input_tokens, output_tokens, cost_usd, slack_message
 		FROM runs WHERE status IN (?, ?) ORDER BY started_at ASC
 	`, StatusQueued, StatusRunning)
@@ -740,7 +757,7 @@ func (s *Store) ListActive(ctx context.Context) ([]Run, error) {
 // не раньше since — для эндпоинта GET /api/stats.
 func (s *Store) Stats(ctx context.Context, since time.Time) (Stats, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, task_id, custom_id, task_name, status, verdict, session_id, started_at, finished_at, error,
+		SELECT id, task_id, kind, custom_id, task_name, status, verdict, session_id, started_at, finished_at, error,
 		       input_tokens, output_tokens, cost_usd, slack_message
 		FROM runs WHERE started_at >= ? ORDER BY started_at DESC
 	`, since.UTC())
@@ -777,7 +794,7 @@ func scanRuns(rows *sql.Rows) ([]Run, error) {
 	var runs []Run
 	for rows.Next() {
 		var r Run
-		if err := rows.Scan(&r.ID, &r.TaskID, &r.CustomID, &r.TaskName, &r.Status, &r.Verdict, &r.SessionID, &r.StartedAt, &r.FinishedAt, &r.Error,
+		if err := rows.Scan(&r.ID, &r.TaskID, &r.Kind, &r.CustomID, &r.TaskName, &r.Status, &r.Verdict, &r.SessionID, &r.StartedAt, &r.FinishedAt, &r.Error,
 			&r.InputTokens, &r.OutputTokens, &r.CostUSD, &r.SlackMessage); err != nil {
 			return nil, fmt.Errorf("scan run row: %w", err)
 		}

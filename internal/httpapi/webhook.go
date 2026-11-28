@@ -57,6 +57,9 @@ func newWebhookHandler(deps Deps) http.HandlerFunc {
 		}
 
 		deps.Queue.Submit(payload.TaskID)
+		if deps.GenQueue != nil {
+			deps.GenQueue.Submit(payload.TaskID)
+		}
 		w.WriteHeader(http.StatusOK)
 	}
 }

@@ -1,0 +1,48 @@
+# syntax=docker/dockerfile:1
+#
+# Единый контейнер «Go-сервис + приложение panels»: Go вызывает генератор
+# платёжных методов (`php yii payment-generator/generate`) напрямую, без
+# docker exec. Базой служит PHP 8.4-образ panels (тот же, что у panels_php84),
+# в котором уже есть PHP, расширения, composer-зависимости и Claude Code.
+#
+#   docker build -f Dockerfile.panels --build-arg BASE_IMAGE=<образ panels_php84> -t reviewer-panels .
+#
+# Требования к базовому образу (проверить при первом запуске, см. README):
+#   - php 8.4 и `claude` в PATH;
+#   - git и ssh-клиент (генератор сам пушит ветки PaymentsMethods и Migrations);
+#   - пользователь RUN_USER с правами на запись в /data, рабочие копии
+#     PaymentsMethods/Migrations, runtime/ и var/ генератора.
+
+ARG BASE_IMAGE=panels_php84
+
+FROM golang:1.23 AS build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/reviewer ./cmd/reviewer
+
+FROM ${BASE_IMAGE}
+ARG RUN_USER=www-data
+
+COPY --from=build /out/reviewer /usr/local/bin/reviewer
+
+RUN mkdir -p /data/generate && chown -R ${RUN_USER} /data
+
+ENV DB_PATH=/data/state.db \
+    GEN_WORKDIR=/var/www/panel \
+    GEN_RESULT_DIR=/data/generate \
+    PORT=8080
+
+EXPOSE 8080
+USER ${RUN_USER}
+WORKDIR /var/www/panel
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD ["php", "-r", "exit(@file_get_contents('http://127.0.0.1:8080/healthz') === 'ok' ? 0 : 1);"]
+
+# Go-сервис — единственный долгоживущий процесс (PID 1); php запускается
+# на каждую задачу отдельно. В образе panels может быть свой ENTRYPOINT
+# (php-fpm и т.п.) — он здесь намеренно заменён.
+ENTRYPOINT []
+CMD ["/usr/local/bin/reviewer"]

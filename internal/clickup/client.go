@@ -92,6 +92,17 @@ type Task struct {
 	// реальный разработчик, а не тот, кто был назначен на задачу до снятия
 	// исполнителей на время проверки.
 	DeveloperIDs []int
+	// TextFields — custom fields со строковым значением (text, short_text,
+	// url, email): имя поля в нижнем регистре без крайних пробелов → значение.
+	// Пустые и нестроковые поля не попадают. Нужны генерации (метод,
+	// ссылка на документацию, валюты — см. internal/generate).
+	TextFields map[string]string
+}
+
+// TextField возвращает значение строкового custom field по имени (без учёта
+// регистра) или "".
+func (t *Task) TextField(name string) string {
+	return t.TextFields[strings.ToLower(strings.TrimSpace(name))]
 }
 
 type apiError struct {
@@ -253,6 +264,29 @@ func developerIDsFromCustomFields(fields []rawCustomField) []int {
 	return nil
 }
 
+// textFieldTypes — типы custom fields ClickUp, значение которых — строка.
+// Дата тоже приходит строкой (миллисекунды), поэтому тип проверяется явно.
+var textFieldTypes = map[string]bool{"text": true, "short_text": true, "url": true, "email": true}
+
+// textFieldsFromCustomFields собирает custom fields со строковым значением
+// (см. Task.TextFields).
+func textFieldsFromCustomFields(fields []rawCustomField) map[string]string {
+	out := map[string]string{}
+	for _, f := range fields {
+		if !textFieldTypes[f.Type] || len(f.Value) == 0 {
+			continue
+		}
+		var v string
+		if err := json.Unmarshal(f.Value, &v); err != nil {
+			continue
+		}
+		if v = strings.TrimSpace(v); v != "" {
+			out[strings.ToLower(strings.TrimSpace(f.Name))] = v
+		}
+	}
+	return out
+}
+
 // GetTask загружает полную карточку задачи по её ID.
 func (c *Client) GetTask(ctx context.Context, taskID string) (*Task, error) {
 	body, err := c.doRequest(ctx, http.MethodGet, "/task/"+taskID, nil, nil)
@@ -274,6 +308,7 @@ func (c *Client) GetTask(ctx context.Context, taskID string) (*Task, error) {
 		ListID:       raw.List.ID,
 		CreatorID:    raw.Creator.ID,
 		DeveloperIDs: developerIDsFromCustomFields(raw.CustomFields),
+		TextFields:   textFieldsFromCustomFields(raw.CustomFields),
 	}
 	for _, t := range raw.Tags {
 		task.Tags = append(task.Tags, t.Name)

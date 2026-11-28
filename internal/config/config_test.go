@@ -133,3 +133,37 @@ func TestNormalizeStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestLoad_GenerationDisabledByDefault(t *testing.T) {
+	cfg, err := Load(envMap(nil))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Gen.Enabled {
+		t.Error("generation must be disabled without GEN_LIST_ID")
+	}
+	if cfg.Gen.TriggerTag != "ai-gen" || cfg.Gen.Timeout != 90*time.Minute || cfg.Gen.Workdir != "/var/www/panel" {
+		t.Errorf("unexpected defaults: %+v", cfg.Gen)
+	}
+}
+
+func TestLoad_GenerationEnabled(t *testing.T) {
+	cfg, err := Load(envMap(map[string]string{
+		"GEN_LIST_ID":    "gen1",
+		"GEN_TIMEOUT":    "2h",
+		"GEN_EXTRA_ARGS": "--effort=high  --max-budget=10",
+	}))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.Gen.Enabled || cfg.Gen.Timeout != 2*time.Hour || len(cfg.Gen.ExtraArgs) != 2 {
+		t.Errorf("unexpected gen config: %+v", cfg.Gen)
+	}
+}
+
+func TestLoad_GenerationBadTimezone(t *testing.T) {
+	_, err := Load(envMap(map[string]string{"GEN_TZ": "Mars/Olympus"}))
+	if err == nil || !strings.Contains(err.Error(), "GEN_TZ") {
+		t.Fatalf("expected GEN_TZ error, got %v", err)
+	}
+}
